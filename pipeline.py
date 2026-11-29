@@ -252,8 +252,9 @@ def _duplicate_owners(pages: list[dict[str, Any]], stage_property_id: str) -> di
         if page.get("archived") or page.get("in_trash"):
             continue
         # A duplicate previously held by this guard cannot become the new owner.
-        if (_stage_value(page, stage_property_id) == "Review Hold"
-                and _plain_text(page["properties"].get("AI Qualification Reason")).startswith("Duplicate @")):
+        if (_stage_value(page, stage_property_id) == "Duplicate"
+                or (_stage_value(page, stage_property_id) == "Review Hold"
+                    and _plain_text(page["properties"].get("AI Qualification Reason")).startswith("Duplicate @"))):
             continue
         handle = instagram_handle_from_profile_url(candidate_from_page(page)["verified_profile_url"])
         if not handle:
@@ -485,12 +486,12 @@ def run_outreach() -> int:
             try:
                 _mark_terminal(
                     session, settings, candidate, stage_property_id=stage_property_id,
-                    stage="Review Hold",
+                    stage="Duplicate",
                     reason=f"Duplicate @{handle}: existing {owner.get('url') or owner['id']} "
                            f"(Stage: {_stage_value(owner, stage_property_id) or 'blank'}). Do not contact.",
                 )
                 processed += 1
-                print(f"Review Hold: duplicate {label} — retained {owner['id']}")
+                print(f"Duplicate: {label} — retained {owner['id']}")
             except Exception as exc:
                 failed += 1
                 print(f"ERROR: duplicate {label}: {exc}", file=sys.stderr)

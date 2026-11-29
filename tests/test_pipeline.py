@@ -176,6 +176,12 @@ class DuplicateProfileTests(unittest.TestCase):
         }
         self.assertIs(_duplicate_owners([ready, held], "stage-id")["fighter"], ready)
 
+    def test_duplicate_stage_cannot_become_owner(self):
+        duplicate = self.prospect("duplicate", "https://instagram.com/fighter/", "Duplicate")
+        blank = self.prospect("blank", "https://instagram.com/fighter", "")
+        self.assertEqual(_duplicate_owners([duplicate], "stage-id"), {})
+        self.assertIs(_duplicate_owners([duplicate, blank], "stage-id")["fighter"], blank)
+
     def test_manual_review_hold_still_blocks_ready(self):
         held = self.prospect("held", "https://instagram.com/fighter/", "Review Hold")
         ready = self.prospect("ready", "https://instagram.com/fighter/", "Ready to Send")
