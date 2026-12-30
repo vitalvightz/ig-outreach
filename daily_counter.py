@@ -18,33 +18,122 @@ from qualification import (QUALIFIED_AT, RECEIPT, count_today,
                            profile, receipt, reconcile, stage, today_bounds, utc_time)
 
 
+import importlib.util
+import sys
+from urllib.parse import urlsplit
+
+
+_SHARED_LIMITER = None
+_SHARED_LIMITER_CHECKED = False
+
+
+def _load_shared_limiter():
+    """Reuse Jugging's tools/sync_notion_followups.py rate limiter without duplicating it.
+
+    Fails loudly (no silent fallback) when NOTION_RATE_LIMITER_PATH or
+    NOTION_RATE_LIMIT_STATE is explicitly configured.
+    """
+    global _SHARED_LIMITER, _SHARED_LIMITER_CHECKED
+    if _SHARED_LIMITER_CHECKED:
+        return _SHARED_LIMITER
+
+    require_shared = bool(
+        os.getenv("NOTION_RATE_LIMITER_PATH", "").strip()
+        or os.getenv("NOTION_RATE_LIMIT_STATE", "").strip()
+    )
+
+    if "sync_notion_followups" in sys.modules:
+        _SHARED_LIMITER = sys.modules["sync_notion_followups"]
+        _SHARED_LIMITER_CHECKED = True
+        return _SHARED_LIMITER
+
+    here = Path(__file__).resolve()
+    env_path = os.getenv("NOTION_RATE_LIMITER_PATH", "").strip()
+    candidates = [Path(env_path)] if env_path else [
+        Path("/opt/unlxck/tools/sync_notion_followups.py"),
+        here.parents[2] / "tools" / "sync_notion_followups.py",
+        here.parent.parent / "Jugging" / "tools" / "sync_notion_followups.py",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("sync_notion_followups", candidate)
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                sys.modules["sync_notion_followups"] = module
+                _SHARED_LIMITER = module
+                _SHARED_LIMITER_CHECKED = True
+                return _SHARED_LIMITER
+
+    if require_shared:
+        checked = ", ".join(str(c) for c in candidates)
+        raise RuntimeError(
+            f"Shared Notion rate limiter not found (checked: {checked}). "
+            "Set NOTION_RATE_LIMITER_PATH to /opt/unlxck/tools/sync_notion_followups.py."
+        )
+    _SHARED_LIMITER_CHECKED = True
+    return None
+
+
 class NotionSession(requests.Session):
-    """Pace Notion requests and retry transient failures, including Retry-After."""
-    def __init__(self):
+    """Pace Notion requests via the shared rate limiter and retry transient failures."""
+    def __init__(self, limiter=None):
         super().__init__()
+        self._limiter = limiter if limiter is not None else _load_shared_limiter()
         self._last_request = 0.0
+
+    def _reserve_slot(self):
+        if self._limiter is not None:
+            self._limiter._reserve_request_slot()
+        else:
+            time.sleep(max(0, 0.45 - (time.monotonic() - self._last_request)))
+            self._last_request = time.monotonic()
+
+    def _parse_retry_after(self, value, default):
+        if self._limiter is not None:
+            return self._limiter.parse_retry_after(value, default)
+        try:
+            return max(0.0, float(value)) if value is not None else default
+        except (TypeError, ValueError):
+            return default
+
+    def _record_cooldown(self, delay):
+        if self._limiter is not None:
+            self._limiter._record_cooldown(delay)
+
+    def _log_metric(self, method, url, status, retry_after=None):
+        if self._limiter is not None:
+            path = urlsplit(str(url)).path.removeprefix("/v1")
+            self._limiter._log_notion_metric(method.upper(), path, status, retry_after=retry_after)
 
     def request(self, method, url, **kwargs):
         for attempt in range(5):
-            time.sleep(max(0, .35 - (time.monotonic() - self._last_request)))
-            self._last_request = time.monotonic()
+            self._reserve_slot()  # Every attempt (including retries) checks shared cooldown & pacing.
             try:
                 response = super().request(method, url, **kwargs)
             except (requests.Timeout, requests.ConnectionError):
                 if attempt == 4:
                     raise
-            else:
-                if response.status_code not in {429, 500, 502, 503, 504} or attempt == 4:
-                    return response
-                try:
-                    delay = float(response.headers.get("Retry-After", 2 ** attempt))
-                except ValueError:
-                    delay = 2 ** attempt
-                if delay > 60:
-                    response.raise_for_status()  # Defer to the next scheduler pass.
-                time.sleep(max(0, delay))
+                self._record_cooldown(2 ** attempt)
                 continue
-            time.sleep(2 ** attempt)
+
+            status = response.status_code
+            delay = None
+            if status in {429, 529}:
+                delay = self._parse_retry_after(response.headers.get("Retry-After"), 2 ** attempt)
+                self._record_cooldown(delay)
+            self._log_metric(method, url, status, retry_after=delay)
+
+            if status not in {429, 500, 502, 503, 504, 529} or attempt == 4:
+                return response
+            if delay is None:
+                delay = self._parse_retry_after(response.headers.get("Retry-After"), 2 ** attempt)
+            if delay > 60:
+                response.raise_for_status()  # Cooldown already persisted; defer to next scheduler pass.
+            if self._limiter is None:
+                time.sleep(max(0, delay))
+            else:
+                self._record_cooldown(delay)
         raise RuntimeError("Notion retry budget exhausted")
 
 

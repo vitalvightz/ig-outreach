@@ -986,12 +986,48 @@ class IntegrationTests(unittest.TestCase):
     @patch("daily_counter.time.sleep")
     @patch("requests.Session.request")
     def test_rate_limit_and_transient_retries(self, request, sleep):
+        recorded = []
+        reserved = []
+
+        class RecordingLimiter:
+            def _reserve_request_slot(self):
+                reserved.append(1)
+
+            def parse_retry_after(self, value, default):
+                return float(value) if value is not None else default
+
+            def _record_cooldown(self, delay):
+                recorded.append(delay)
+
+            def _log_notion_metric(self, method, path, status, retry_after=None):
+                pass
+
         request.side_effect = [Response(status=429, headers={"Retry-After": "1"}),
                                Response(status=503), Response({"results": []})]
-        response = NotionSession().post("https://api.notion.com/test")
+        response = NotionSession(limiter=RecordingLimiter()).post("https://api.notion.com/test")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(request.call_count, 3)
-        self.assertIn(unittest.mock.call(1.0), sleep.call_args_list)
+        self.assertEqual(len(reserved), 3)  # Every attempt including retries calls _reserve_request_slot
+        self.assertIn(1.0, recorded)
+
+    def test_loader_fails_loudly_when_configured_path_missing(self):
+        import os
+        import sys
+        import daily_counter
+        old_limiter = daily_counter._SHARED_LIMITER
+        old_checked = daily_counter._SHARED_LIMITER_CHECKED
+        old_mod = sys.modules.pop("sync_notion_followups", None)
+        try:
+            daily_counter._SHARED_LIMITER = None
+            daily_counter._SHARED_LIMITER_CHECKED = False
+            with patch.dict(os.environ, {"NOTION_RATE_LIMITER_PATH": "/nonexistent/sync_notion_followups.py"}):
+                with self.assertRaises(RuntimeError):
+                    daily_counter._load_shared_limiter()
+        finally:
+            daily_counter._SHARED_LIMITER = old_limiter
+            daily_counter._SHARED_LIMITER_CHECKED = old_checked
+            if old_mod is not None:
+                sys.modules["sync_notion_followups"] = old_mod
 
     @patch("daily_counter.time.sleep")
     @patch("requests.Session.request")
@@ -1000,6 +1036,40 @@ class IntegrationTests(unittest.TestCase):
         with self.assertRaises(requests.Timeout):
             NotionSession().get("https://api.notion.com/test")
         self.assertEqual(request.call_count, 5)
+
+    def test_shared_limiter_persists_long_retry_after_and_metrics(self):
+        import tempfile
+        import json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "rate-limit.state"
+            metrics_file = Path(tmp) / "notion-metrics.jsonl"
+            recorded = []
+            logged = []
+
+            class FakeLimiter:
+                def _reserve_request_slot(self):
+                    pass
+
+                def parse_retry_after(self, value, default):
+                    return float(value) if value is not None else default
+
+                def _record_cooldown(self, delay):
+                    recorded.append(delay)
+                    state_file.write_text(str(delay))
+
+                def _log_notion_metric(self, method, path, status, retry_after=None):
+                    logged.append((method, path, status, retry_after))
+                    with open(metrics_file, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"method": method, "path": path, "status": status, "retry_after": retry_after}) + "\n")
+
+            session = NotionSession(limiter=FakeLimiter())
+            with patch("requests.Session.request", return_value=Response(status=429, headers={"Retry-After": "420"})):
+                with self.assertRaises(requests.HTTPError):
+                    session.get("https://api.notion.com/v1/pages/abc")
+            self.assertEqual(recorded, [420.0])
+            self.assertEqual(float(state_file.read_text()), 420.0)
+            self.assertEqual(logged, [("GET", "/pages/abc", 429, 420.0)])
 
 
 if __name__ == "__main__":

@@ -10,8 +10,11 @@ WorkingDirectory=/opt/ig-outreach
 EnvironmentFile=/etc/unlxck/outreach.env
 Environment=COUNTER_ONLY=true
 Environment=OUTREACH_COUNTER_STATE=/var/lib/unlxck-counter/daily-counter.sqlite3
+Environment=NOTION_RATE_LIMIT_STATE=/home/unlxck-deploy/unlxck-notion-state/rate-limit.state
+Environment=NOTION_METRICS_LOG=/home/unlxck-deploy/unlxck-notion-state/notion-metrics.jsonl
+Environment=NOTION_WORKER_NAME=daily_counter
 StateDirectory=unlxck-counter
 StateDirectoryMode=0700
-UMask=0077
+UMask=0007
 ExecStart=/opt/ig-outreach/.venv/bin/python /opt/ig-outreach/pipeline.py
 TimeoutStartSec=10min
